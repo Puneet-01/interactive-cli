@@ -59,9 +59,10 @@ func (s *Service) Register(ctx context.Context, username, password string) (*mod
 
 // LoginResult holds the outcome of a login attempt.
 type LoginResult struct {
-	Session   *models.Session
-	User      *models.User
-	NeedsTOTP bool
+	Session           *models.Session
+	User              *models.User
+	NeedsTOTP         bool
+	RemainingAttempts int // only set on ErrInvalidCredentials
 }
 
 // Login authenticates a user with username and password.
@@ -84,7 +85,11 @@ func (s *Service) Login(ctx context.Context, username, password string) (*LoginR
 		if err := s.db.IncrementFailedAttempts(ctx, user.ID, s.config.MaxFailedAttempts, s.config.LockoutDuration); err != nil {
 			return nil, fmt.Errorf("record failed attempt: %w", err)
 		}
-		return nil, ErrInvalidCredentials
+		remaining := s.config.MaxFailedAttempts - (user.FailedAttempts + 1)
+		if remaining < 0 {
+			remaining = 0
+		}
+		return &LoginResult{RemainingAttempts: remaining}, ErrInvalidCredentials
 	}
 
 	if user.TOTPEnabled {

@@ -1,179 +1,201 @@
 # CLI Auth System
 
-A secure command-line authentication system built with Go, featuring user registration, bcrypt password hashing, optional TOTP-based two-factor authentication, account lockout, and session management. Data is persisted in PostgreSQL running in Docker.
+A small Go CLI for user authentication — register, login, sessions, TOTP 2FA, and account lockout. Everything runs in Docker so you don't need Go or Postgres installed locally.
 
-## Features
+## What it does
 
-- **User registration** with username and password validation
-- **Secure login** with bcrypt password hashing
-- **TOTP 2FA** compatible with Google Authenticator
-- **Account lockout** after configurable failed login attempts
-- **Session management** with configurable timeout
-- **Interactive CLI** with command history and tab completion
-- **Dockerized** app and database with persistent storage
+- Register users with bcrypt-hashed passwords
+- Login with session management (UUID tokens, configurable expiry)
+- TOTP 2FA (works with Google Authenticator)
+- Lock accounts after too many failed login attempts
+- Persist everything in PostgreSQL
+- Interactive prompt with command history, tab-completion, and a `clear` command
+- Clear `Error:` / `Success:` feedback on every action
 
-## Prerequisites
+## Interactive prompt
 
-- [Docker](https://docs.docker.com/get-docker/) and Docker Compose
-- (Optional) Go 1.24+ for local development
+The CLI uses [readline](https://github.com/chzyer/readline) for the main command loop:
 
-## Quick Start
+- **Tab completion** — press Tab to autocomplete commands (`register`, `login`, `whoami`, etc.). Suggestions update based on whether you're logged in.
+- **Command history** — up/down arrows to recall previous commands.
+- **clear** — type `clear` to wipe the terminal screen.
 
-1. **Clone and enter the project directory:**
+Works in Docker too, as long as you start with `docker compose run --rm app` (needs a real terminal).
 
-   ```bash
-   cd cli
-   ```
+## Error and success messages
 
-2. **Start the application:**
+Every operation gives explicit feedback — no silent failures:
 
-   ```bash
-   docker compose up app --build
-   ```
+```
+Error: invalid username or password — 3 attempt(s) remaining before lockout.
+Error: account is locked due to too many failed login attempts (try again in 14m58s)
+Error: you must be logged in — use 'login' first
+Error: passwords do not match
+Error: unknown command 'foo'. Type 'help' for available commands.
 
-   This starts PostgreSQL and attaches you to the interactive CLI. Use `docker compose up app` (not plain `docker compose up`) so keyboard input reaches the app.
+Success: account 'puneet' created — you can now log in
+Success: two-factor authentication enabled
+Success: logged out
+```
 
-3. **Use the CLI** — you should see the `auth>` prompt:
+Wrong password during login? It re-prompts and tells you how many attempts you have left before lockout.
 
-   ```
-   Welcome to CLI Auth System
-   Type 'help' for available commands.
-   auth>
-   ```
+## Requirements
+
+Just Docker.
+
+```bash
+docker --version
+docker compose version
+```
+
+[Docker Desktop](https://docs.docker.com/get-docker/) on Mac/Windows, or Docker Engine + Compose on Linux.
+
+## Getting started
+
+```bash
+git clone <repo-url>
+cd cli
+
+docker compose build
+docker compose up -d db
+docker compose run --rm app
+```
+
+You should land on an `auth>` prompt. Type `help` to see what's available.
+
+**Heads up:** use `docker compose run --rm app`, not `docker compose up`. Compose attaches stdin to all services when you `up`, so your keyboard input never reaches the CLI. `--rm` just cleans up the container when you exit — optional but nice.
+
+When you're done:
+
+```bash
+docker compose down        # stop, keep data
+docker compose down -v     # stop and wipe the database
+```
 
 ## Commands
 
-### Before Login
+**Before login:** `register`, `login`, `help`, `clear`, `exit`
 
-| Command    | Description                          |
-|------------|--------------------------------------|
-| `register` | Create a new user account            |
-| `login`    | Log in with username and password    |
-| `help`     | Show available commands              |
-| `exit`     | Quit the program                     |
+**After login:** `whoami`, `enable-2fa`, `disable-2fa`, `logout`, `help`, `clear`, `exit`
 
-### After Login
-
-| Command       | Description                              |
-|---------------|------------------------------------------|
-| `whoami`      | Show current user details                |
-| `enable-2fa`  | Enable TOTP-based two-factor auth        |
-| `disable-2fa` | Disable two-factor auth (requires password) |
-| `logout`      | End the current session                  |
-| `help`        | Show available commands                  |
-| `exit`        | Quit the program                         |
-
-After a successful login, user details are displayed automatically:
-
-- Username
-- Registration date
-- MFA status (enabled/disabled)
-- Session expiration time
-- Last login time
-
-## Usage Example
+## Example session
 
 ```
 auth> register
-Username: alice
+Username: puneet
 Password:
 Confirm password:
-Success: Account 'alice' created. You can now log in.
+Success: Account 'puneet' created. You can now log in.
 
 auth> login
-Username: alice
+Username: puneet
 Password:
 --- User Details ---
-  Username:            alice
+  Username:            puneet
   Registration date:   2026-06-30T12:00:00Z
   MFA status:          disabled
   Session expires:     2026-06-30T12:30:00Z
   Last login:          2026-06-30T12:00:00Z
 --------------------
 
-alice> enable-2fa
+puneet> enable-2fa
 Scan this secret into Google Authenticator (or compatible app):
   Secret: JBSWY3DPEHPK3PXP
-  URI:    otpauth://totp/CLI-Auth:alice?secret=...
+  URI:    otpauth://totp/CLI-Auth:puneet?secret=...
 Enter the 6-digit code from your authenticator to confirm:
 TOTP code: 123456
 Success: Two-factor authentication enabled.
 
-alice> logout
+puneet> logout
 Success: Logged out.
 ```
 
-## Configuration
+## Checking the database
 
-Environment variables (set in `docker-compose.yml` or locally):
-
-| Variable              | Default                                              | Description                        |
-|-----------------------|------------------------------------------------------|------------------------------------|
-| `DATABASE_URL`        | `postgres://authuser:authpass@db:5432/authdb?sslmode=disable` | PostgreSQL connection string |
-| `SESSION_TIMEOUT`     | `30m`                                                | Session duration                   |
-| `MAX_FAILED_ATTEMPTS` | `5`                                                  | Failed attempts before lockout     |
-| `LOCKOUT_DURATION`    | `15m`                                                | Account lockout duration           |
-| `BCRYPT_COST`         | `12`                                                 | bcrypt hashing cost factor         |
-
-## Local Development
+The DB runs inside Docker and isn't exposed on localhost by default. To poke around:
 
 ```bash
-# Start only the database
-docker compose up db -d
+docker compose exec db psql -U authuser -d authdb
+```
 
-# Set environment and run locally
-export DATABASE_URL="postgres://authuser:authpass@localhost:5432/authdb?sslmode=disable"
-go run ./cmd/cli
+A few useful queries once you're in:
 
-# Run tests
+```sql
+SELECT id, username, totp_enabled, created_at FROM users;
+SELECT * FROM sessions WHERE expires_at > NOW();
+```
+
+Or skip the shell entirely:
+
+```bash
+docker compose exec db psql -U authuser -d authdb \
+  -c "SELECT id, username, totp_enabled, created_at FROM users;"
+```
+
+Default credentials: `authuser` / `authpass`, database `authdb`. These come from `.env.example` and can be changed via a `.env` file.
+
+## Configuration
+
+Defaults work fine without any setup. If you want to tweak things:
+
+```bash
+cp .env.example .env
+```
+
+Compose picks up `.env` automatically. Main knobs:
+
+| Variable | Default | What it does |
+|---|---|---|
+| `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | authuser / authpass / authdb | Database credentials |
+| `SESSION_TIMEOUT` | 30m | How long a login session lasts |
+| `MAX_FAILED_ATTEMPTS` | 5 | Wrong passwords before lockout |
+| `LOCKOUT_DURATION` | 15m | How long the lockout lasts |
+| `BCRYPT_COST` | 12 | Hashing cost (higher = slower, more secure) |
+
+The app builds `DATABASE_URL` from the Postgres vars inside Docker — you don't need to set it manually unless you're running the app locally with `go run`.
+
+## Running tests
+
+Needs Go 1.24+ installed:
+
+```bash
 go test ./...
 ```
 
-## Project Structure
+## Local development
 
-```
-.
-├── cmd/cli/              # Application entry point
-├── internal/
-│   ├── auth/             # Authentication logic (password, TOTP, sessions)
-│   ├── cli/              # Interactive command-line interface
-│   ├── config/           # Environment configuration
-│   ├── db/               # Database layer and migrations
-│   │   └── migrations/   # SQL schema migrations
-│   └── models/           # Data models
-├── Dockerfile
-├── docker-compose.yml
-└── README.md
-```
-
-## Database Schema
-
-Migrations run automatically on startup. See `internal/db/migrations/001_init.sql`:
-
-- **users** — accounts with password hash, TOTP settings, lockout state
-- **sessions** — active sessions with expiration timestamps
-
-## Security
-
-- Passwords hashed with **bcrypt** (cost factor 12 by default)
-- Passwords never stored or logged in plaintext
-- **Account lockout** after repeated failed login or TOTP attempts
-- **Session tokens** are UUIDs with server-side expiration
-- TOTP secrets generated with cryptographically secure random bytes
-- Password input hidden during entry
-
-## Stopping
+If you want to run the app outside Docker (faster iteration on code changes):
 
 ```bash
-docker compose down
+docker compose up db -d
+
+# expose the db port first — add "5434:5432" under db.ports in docker-compose.yml
+export DATABASE_URL="postgres://authuser:authpass@localhost:5434/authdb?sslmode=disable"
+go run ./cmd/cli
 ```
 
-Data in the `postgres_data` volume is preserved. To remove all data:
+## Project layout
 
-```bash
-docker compose down -v
+```
+cmd/cli/          entry point
+internal/
+  auth/           login, register, TOTP, sessions
+  cli/            interactive prompt and commands
+  config/         env var loading
+  db/             postgres layer + migrations
+  models/         User, Session structs
+Dockerfile
+docker-compose.yml
+.env.example
 ```
 
-## License
+Migrations in `internal/db/migrations/001_init.sql` run automatically on startup. Two tables: `users` (accounts, password hash, TOTP config, lockout state) and `sessions` (token, user_id, expiry).
 
-MIT
+## Notes for reviewers
+
+1. Only Docker is required to run this — no Go, no local Postgres
+2. First build takes a few minutes (pulls images, downloads deps)
+3. Use `docker compose run --rm app` for the interactive CLI
+4. Data persists across restarts in a Docker volume; `docker compose down -v` wipes it
+5. Tab-completion, history, and `clear` work in any real terminal (including Docker via `docker compose run --rm app`)

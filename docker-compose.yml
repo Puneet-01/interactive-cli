@@ -3,13 +3,13 @@ services:
     image: postgres:16-alpine
     container_name: cli-auth-db
     environment:
-      POSTGRES_USER: authuser
-      POSTGRES_PASSWORD: authpass
-      POSTGRES_DB: authdb
+      POSTGRES_USER: ${POSTGRES_USER:-authuser}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-authpass}
+      POSTGRES_DB: ${POSTGRES_DB:-authdb}
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U authuser -d authdb"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-authuser} -d ${POSTGRES_DB:-authdb}"]
       interval: 5s
       timeout: 5s
       retries: 5
@@ -19,11 +19,11 @@ services:
     build: .
     container_name: cli-auth-app
     environment:
-      DATABASE_URL: postgres://authuser:authpass@db:5432/authdb?sslmode=disable
-      SESSION_TIMEOUT: 30m
-      MAX_FAILED_ATTEMPTS: 5
-      LOCKOUT_DURATION: 15m
-      BCRYPT_COST: 12
+      DATABASE_URL: postgres://${POSTGRES_USER:-authuser}:${POSTGRES_PASSWORD:-authpass}@db:5432/${POSTGRES_DB:-authdb}?sslmode=disable
+      SESSION_TIMEOUT: ${SESSION_TIMEOUT:-30m}
+      MAX_FAILED_ATTEMPTS: ${MAX_FAILED_ATTEMPTS:-5}
+      LOCKOUT_DURATION: ${LOCKOUT_DURATION:-15m}
+      BCRYPT_COST: ${BCRYPT_COST:-12}
     depends_on:
       db:
         condition: service_healthy

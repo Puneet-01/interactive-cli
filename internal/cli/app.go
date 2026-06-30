@@ -3,14 +3,16 @@ package cli
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
 
-	"github.com/c-bata/go-prompt"
+	"github.com/chzyer/readline"
 	"github.com/puneet/cli-auth/internal/auth"
 	"github.com/puneet/cli-auth/internal/models"
 	"golang.org/x/term"
@@ -18,11 +20,11 @@ import (
 
 // App is the interactive CLI application.
 type App struct {
-	auth       *auth.Service
-	reader     *bufio.Reader
-	sessionID  string
-	user       *models.User
-	session    *models.Session
+	auth        *auth.Service
+	reader      *bufio.Reader
+	sessionID   string
+	user        *models.User
+	session     *models.Session
 	pendingTOTP *models.User
 }
 
@@ -59,66 +61,91 @@ func (a *App) Run(ctx context.Context) {
 	}
 }
 
-func (a *App) readLine() string {
-	prefix := "auth> "
+func (a *App) promptPrefix() string {
 	if a.isLoggedIn() {
-		prefix = fmt.Sprintf("%s> ", a.user.Username)
+		return fmt.Sprintf("%s> ", a.user.Username)
 	}
+	return "auth> "
+}
 
-	if useAdvancedPrompt() {
-		executor := func(in prompt.Document) []prompt.Suggest {
-			return a.commandSuggestions(in)
+func (a *App) readLine() string {
+	prefix := a.promptPrefix()
+
+	if useInteractiveInput() {
+		if line, ok := a.readLineInteractive(prefix); ok {
+			return line
 		}
-		return prompt.Input(prefix, executor,
-			prompt.OptionTitle("CLI Auth"),
-			prompt.OptionPrefixTextColor(prompt.Yellow),
-		)
 	}
 
+	return a.readLineSimple(prefix)
+}
+
+func useInteractiveInput() bool {
+	if os.Getenv("SIMPLE_CLI") != "" {
+		return false
+	}
+	return term.IsTerminal(int(os.Stdin.Fd()))
+}
+
+func (a *App) readLineInteractive(prefix string) (string, bool) {
+	items := make([]readline.PrefixCompleterInterface, 0, len(a.availableCommands()))
+	for _, cmd := range a.availableCommands() {
+		items = append(items, readline.PcItem(cmd))
+	}
+
+	rl, err := readline.NewEx(&readline.Config{
+		Prompt:          prefix,
+		AutoComplete:    readline.NewPrefixCompleter(items...),
+		HistoryFile:     filepath.Join(os.TempDir(), "cli-auth-history"),
+		HistoryLimit:    200,
+		InterruptPrompt: "^C",
+	})
+	if err != nil {
+		return "", false
+	}
+	defer rl.Close()
+
+	line, err := rl.Readline()
+	if err == readline.ErrInterrupt {
+		fmt.Println()
+		return "", true
+	}
+	if err == io.EOF {
+		return "exit", true
+	}
+	if err != nil {
+		a.printError(fmt.Errorf("reading input: %w", err))
+		return "", true
+	}
+
+	return strings.TrimSpace(line), true
+}
+
+func (a *App) readLineSimple(prefix string) string {
 	fmt.Print(prefix)
 	line, err := a.reader.ReadString('\n')
 	if err != nil {
 		if err != io.EOF {
-			fmt.Printf("Error reading input: %v\n", err)
+			a.printError(fmt.Errorf("reading input: %w", err))
 		}
 		return ""
 	}
 	return strings.TrimSpace(line)
 }
 
-// useAdvancedPrompt enables go-prompt tab completion on local terminals only.
-// Docker and other non-interactive environments use simple line input so the
-// prompt (auth>) is always visible.
-func useAdvancedPrompt() bool {
-	if os.Getenv("SIMPLE_CLI") != "" {
-		return false
-	}
-	if _, err := os.Stat("/.dockerenv"); err == nil {
-		return false
-	}
-	return term.IsTerminal(int(os.Stdin.Fd()))
-}
-
-func (a *App) commandSuggestions(in prompt.Document) []prompt.Suggest {
-	commands := a.availableCommands()
-	s := make([]prompt.Suggest, len(commands))
-	for i, c := range commands {
-		s[i] = prompt.Suggest{Text: c, Description: ""}
-	}
-	return prompt.FilterHasPrefix(s, in.GetWordBeforeCursor(), true)
-}
-
 func (a *App) availableCommands() []string {
 	if a.isLoggedIn() {
-		return []string{"whoami", "enable-2fa", "disable-2fa", "logout", "help", "exit"}
+		return []string{"whoami", "enable-2fa", "disable-2fa", "logout", "help", "clear", "exit"}
 	}
-	return []string{"register", "login", "help", "exit"}
+	return []string{"register", "login", "help", "clear", "exit"}
 }
 
 func (a *App) handleCommand(ctx context.Context, cmd string, parts []string) bool {
 	switch cmd {
 	case "help":
 		a.showHelp()
+	case "clear":
+		a.cmdClear()
 	case "exit":
 		fmt.Println("Goodbye!")
 		return false
@@ -135,9 +162,13 @@ func (a *App) handleCommand(ctx context.Context, cmd string, parts []string) boo
 	case "logout":
 		a.cmdLogout(ctx)
 	default:
-		fmt.Printf("Unknown command: %s. Type 'help' for available commands.\n", cmd)
+		fmt.Printf("Error: unknown command '%s'. Type 'help' for available commands.\n", cmd)
 	}
 	return true
+}
+
+func (a *App) cmdClear() {
+	fmt.Print("\033[H\033[2J")
 }
 
 func (a *App) showHelp() {
@@ -146,21 +177,59 @@ func (a *App) showHelp() {
 		fmt.Println("  whoami       - Show current user details")
 		fmt.Println("  enable-2fa   - Enable TOTP-based two-factor authentication")
 		fmt.Println("  disable-2fa  - Disable two-factor authentication")
-		fmt.Println("  logout       - End current session")
+		fmt.Println("  logout       - End the current session")
 		fmt.Println("  help         - Show this help message")
+		fmt.Println("  clear        - Clear the terminal screen")
 		fmt.Println("  exit         - Quit the program")
 	} else {
 		fmt.Println("  register     - Create a new user account")
 		fmt.Println("  login        - Log in with username and password")
 		fmt.Println("  help         - Show this help message")
+		fmt.Println("  clear        - Clear the terminal screen")
 		fmt.Println("  exit         - Quit the program")
 	}
 	fmt.Println()
 }
 
+func (a *App) printError(err error) {
+	if err == nil {
+		return
+	}
+	fmt.Printf("Error: %s\n", userFacingError(err))
+}
+
+func (a *App) printSuccess(msg string) {
+	fmt.Printf("Success: %s\n", msg)
+}
+
+func userFacingError(err error) string {
+	switch {
+	case errors.Is(err, auth.ErrInvalidCredentials):
+		return "invalid username or password"
+	case errors.Is(err, auth.ErrInvalidTOTP):
+		return "invalid TOTP code"
+	case errors.Is(err, auth.ErrUserExists):
+		return "username already exists — pick a different username"
+	case errors.Is(err, auth.ErrSessionExpired):
+		return "session has expired — please log in again"
+	case errors.Is(err, auth.ErrTOTPAlreadyEnabled):
+		return "two-factor authentication is already enabled"
+	case errors.Is(err, auth.ErrTOTPNotEnabled):
+		return "two-factor authentication is not enabled"
+	case errors.Is(err, auth.ErrAccountLocked):
+		return err.Error()
+	default:
+		msg := err.Error()
+		if strings.Contains(msg, "password must be") || strings.Contains(msg, "username must be") || strings.Contains(msg, "username may only") {
+			return msg
+		}
+		return msg
+	}
+}
+
 func (a *App) cmdRegister(ctx context.Context) {
 	if a.isLoggedIn() {
-		fmt.Println("Error: You are already logged in. Log out first.")
+		a.printError(errors.New("you are already logged in — log out first"))
 		return
 	}
 
@@ -169,49 +238,61 @@ func (a *App) cmdRegister(ctx context.Context) {
 	confirm := a.promptPassword("Confirm password: ")
 
 	if password != confirm {
-		fmt.Println("Error: Passwords do not match.")
+		a.printError(errors.New("passwords do not match"))
 		return
 	}
 
 	user, err := a.auth.Register(ctx, username, password)
 	if err != nil {
-		fmt.Printf("Error: %v\n", err)
+		a.printError(err)
 		return
 	}
 
-	fmt.Printf("Success: Account '%s' created. You can now log in.\n", user.Username)
+	a.printSuccess(fmt.Sprintf("account '%s' created — you can now log in", user.Username))
 }
 
 func (a *App) cmdLogin(ctx context.Context) {
 	if a.isLoggedIn() {
-		fmt.Println("Error: You are already logged in. Log out first.")
+		a.printError(errors.New("you are already logged in — log out first"))
 		return
 	}
 
 	username := a.prompt("Username: ")
-	password := a.promptPassword("Password: ")
 
-	result, err := a.auth.Login(ctx, username, password)
-	if err != nil {
-		fmt.Printf("Error: %v\n", err)
-		return
-	}
+	for {
+		password := a.promptPassword("Password: ")
 
-	if result.NeedsTOTP {
-		a.pendingTOTP = result.User
-		code := a.prompt("TOTP code: ")
-		session, err := a.auth.VerifyTOTP(ctx, result.User, code)
+		result, err := a.auth.Login(ctx, username, password)
 		if err != nil {
-			a.pendingTOTP = nil
-			fmt.Printf("Error: %v\n", err)
+			if errors.Is(err, auth.ErrInvalidCredentials) {
+				if result != nil && result.RemainingAttempts > 0 {
+					fmt.Printf("Error: invalid username or password — %d attempt(s) remaining before lockout.\n", result.RemainingAttempts)
+					continue
+				}
+				a.printError(err)
+				return
+			}
+			a.printError(err)
 			return
 		}
-		a.setSession(session, result.User)
-	} else {
-		a.setSession(result.Session, result.User)
-	}
 
-	a.displayUserDetails()
+		if result.NeedsTOTP {
+			a.pendingTOTP = result.User
+			code := a.prompt("TOTP code: ")
+			session, err := a.auth.VerifyTOTP(ctx, result.User, code)
+			if err != nil {
+				a.pendingTOTP = nil
+				a.printError(err)
+				return
+			}
+			a.setSession(session, result.User)
+		} else {
+			a.setSession(result.Session, result.User)
+		}
+
+		a.displayUserDetails()
+		return
+	}
 }
 
 func (a *App) cmdWhoami(ctx context.Context) {
@@ -222,7 +303,7 @@ func (a *App) cmdWhoami(ctx context.Context) {
 	user, session, err := a.auth.ValidateSession(ctx, a.sessionID)
 	if err != nil {
 		a.clearSession()
-		fmt.Printf("Error: %v\n", err)
+		a.printError(err)
 		return
 	}
 
@@ -239,18 +320,18 @@ func (a *App) cmdEnable2FA(ctx context.Context) {
 	user, _, err := a.auth.ValidateSession(ctx, a.sessionID)
 	if err != nil {
 		a.clearSession()
-		fmt.Printf("Error: %v\n", err)
+		a.printError(err)
 		return
 	}
 
 	if user.TOTPEnabled {
-		fmt.Println("Error: Two-factor authentication is already enabled.")
+		a.printError(errors.New("two-factor authentication is already enabled"))
 		return
 	}
 
 	setup, err := a.auth.PrepareEnableTOTP(user.Username)
 	if err != nil {
-		fmt.Printf("Error: %v\n", err)
+		a.printError(err)
 		return
 	}
 
@@ -261,17 +342,16 @@ func (a *App) cmdEnable2FA(ctx context.Context) {
 
 	code := a.prompt("TOTP code: ")
 	if err := a.auth.ConfirmEnableTOTP(ctx, user.ID, setup.Secret, code); err != nil {
-		fmt.Printf("Error: %v\n", err)
+		a.printError(err)
 		return
 	}
 
-	// Refresh user state
 	refreshed, _, err := a.auth.ValidateSession(ctx, a.sessionID)
 	if err == nil {
 		a.user = refreshed
 	}
 
-	fmt.Println("Success: Two-factor authentication enabled.")
+	a.printSuccess("two-factor authentication enabled")
 }
 
 func (a *App) cmdDisable2FA(ctx context.Context) {
@@ -282,18 +362,18 @@ func (a *App) cmdDisable2FA(ctx context.Context) {
 	user, _, err := a.auth.ValidateSession(ctx, a.sessionID)
 	if err != nil {
 		a.clearSession()
-		fmt.Printf("Error: %v\n", err)
+		a.printError(err)
 		return
 	}
 
 	if !user.TOTPEnabled {
-		fmt.Println("Error: Two-factor authentication is not enabled.")
+		a.printError(errors.New("two-factor authentication is not enabled"))
 		return
 	}
 
 	password := a.promptPassword("Enter your password to confirm: ")
 	if err := a.auth.DisableTOTP(ctx, user.ID, password); err != nil {
-		fmt.Printf("Error: %v\n", err)
+		a.printError(err)
 		return
 	}
 
@@ -302,7 +382,7 @@ func (a *App) cmdDisable2FA(ctx context.Context) {
 		a.user = refreshed
 	}
 
-	fmt.Println("Success: Two-factor authentication disabled.")
+	a.printSuccess("two-factor authentication disabled")
 }
 
 func (a *App) cmdLogout(ctx context.Context) {
@@ -311,12 +391,12 @@ func (a *App) cmdLogout(ctx context.Context) {
 	}
 
 	if err := a.auth.Logout(ctx, a.sessionID); err != nil {
-		fmt.Printf("Error: %v\n", err)
+		a.printError(err)
 		return
 	}
 
 	a.clearSession()
-	fmt.Println("Success: Logged out.")
+	a.printSuccess("logged out")
 }
 
 func (a *App) displayUserDetails() {
@@ -345,7 +425,7 @@ func (a *App) isLoggedIn() bool {
 
 func (a *App) requireLogin() bool {
 	if !a.isLoggedIn() {
-		fmt.Println("Error: You must be logged in. Use 'login' first.")
+		a.printError(errors.New("you must be logged in — use 'login' first"))
 		return false
 	}
 	return true
@@ -370,7 +450,7 @@ func (a *App) prompt(label string) string {
 	line, err := a.reader.ReadString('\n')
 	if err != nil {
 		if err != io.EOF {
-			fmt.Printf("Error reading input: %v\n", err)
+			a.printError(fmt.Errorf("reading input: %w", err))
 		}
 		return ""
 	}
@@ -382,7 +462,7 @@ func (a *App) promptPassword(label string) string {
 	bytePassword, err := term.ReadPassword(int(syscall.Stdin))
 	fmt.Println()
 	if err != nil {
-		fmt.Printf("Error reading password: %v\n", err)
+		a.printError(fmt.Errorf("reading password: %w", err))
 		return ""
 	}
 	return strings.TrimSpace(string(bytePassword))
